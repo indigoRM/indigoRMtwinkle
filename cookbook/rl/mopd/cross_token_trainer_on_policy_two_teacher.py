@@ -149,7 +149,7 @@ NUM_GPUS = MODEL_GPUS + STUDENT_SAMPLER_GPUS + sum(TEACHER_GPUS)
 # before twinkle.initialize() so the Ray workers inherit the platform's
 # visible-devices env var (ASCEND_RT_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES),
 # which maps local rank -> physical card.
-DEVICE_IDS = os.environ.get('DEVICE_IDS', '13，14，15，16')
+DEVICE_IDS = os.environ.get('DEVICE_IDS', '').strip()
 if DEVICE_IDS:
     # 兼容中文全角逗号与空格（如 DEVICE_IDS=4，6，7），并尽早校验格式
     DEVICE_IDS = DEVICE_IDS.replace('，', ',').replace(' ', '')
@@ -194,6 +194,7 @@ VOCAB_TOPK = int(os.environ.get('VOCAB_TOPK', 512))
 UNCOMMON_TOPK = int(os.environ.get('UNCOMMON_TOPK', 8192))
 MAX_LENGTH_SEQ = int(os.environ.get('MAX_LENGTH_SEQ', 2048))
 MAX_NEW_TOKENS = int(os.environ.get('MAX_NEW_TOKENS', 2048))
+GEN_TEMPERATURE = float(os.environ.get('GEN_TEMPERATURE', 0.8))
 N_SAMPLES = int(os.environ.get('N_SAMPLES', 1))
 KL_LOSS_WEIGHT = float(
     os.environ.get('KL_LOSS_WEIGHT', 1.0)
@@ -222,6 +223,12 @@ MIN_GEN_TOKENS = int(os.environ.get('MIN_GEN_TOKENS', 5))
 MIN_NEW_TOKENS = int(os.environ.get('MIN_NEW_TOKENS', 50))
 
 ADAPTER_NAME = 'default'
+LOG_INTERVAL = int(
+    os.environ.get('LOG_INTERVAL', 10)
+)
+
+if LOG_INTERVAL <= 0:
+    raise ValueError('LOG_INTERVAL must be greater than 0.')
 
 
 # ── Dataset ───────────────────────────────────────────────────────────────────
@@ -706,7 +713,7 @@ def train():
             SamplingParams(
                 max_tokens=MAX_NEW_TOKENS,
                 min_tokens=MIN_NEW_TOKENS,
-                temperature=1.0,
+                temperature=GEN_TEMPERATURE,
                 num_samples=N_SAMPLES,
             ),
         )
@@ -869,11 +876,18 @@ def train():
         )
 
         teacher_output = {
-            'teacher_logits_group': teacher_logits_list,
-            'teacher_input_ids_group': teacher_input_ids_list,
-            'teacher_input_lengths_group': teacher_input_lengths_list,
-            'teacher_labels': [student_labels] * NUM_TEACHERS,
-        }
+    'teacher_logits_group': teacher_logits_list,
+
+    'teacher_input_ids_group': teacher_input_ids_list,
+
+    'teacher_input_lengths_group': teacher_input_lengths_list,
+
+    'student_prompt_char_lengths': student_prompt_char_lengths,
+
+    'teacher_prompt_char_lengths_group': teacher_prompt_char_lengths_list,
+
+    'teacher_labels': [student_labels] * NUM_TEACHERS,
+}
 
         # ── Step 6: Student forward + CrossToken backward ────────────────────
         student_outputs = student_model.forward_backward(
@@ -886,10 +900,19 @@ def train():
         student_model.clip_grad_and_step(adapter_name=ADAPTER_NAME)
 
         # ── Logging ───────────────────────────────────────────────────────────
-        metric = student_model.calculate_metric(
-            is_training=True, adapter_name=ADAPTER_NAME,
-        )
-        logger.info(f'[Update {optim_step}/{MAX_STEPS}] {metric}')
+        if (
+            optim_step % LOG_INTERVAL == 0
+            or optim_step == 1
+            or optim_step == MAX_STEPS
+        ):
+            metric = student_model.calculate_metric(
+                is_training=True,
+                adapter_name=ADAPTER_NAME,
+            )
+
+            logger.info(
+                f'[Update {optim_step}/{MAX_STEPS}] {metric}'
+            )
 
         # ── Checkpoint ────────────────────────────────────────────────────────
         if optim_step > 0 and optim_step % 100 == 0:
