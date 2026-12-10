@@ -632,7 +632,6 @@ class CrossTokenLoss(Loss):
         # Compute loss per teacher
         total_kd = torch.tensor(0.0, device=student_logits.device)
         ce_loss = self._compute_ce(student_logits, labels)
-        teacher_metrics = []
 
         for i in range(self.num_teachers):
             t_logits = teacher_logits_group[i]
@@ -655,7 +654,7 @@ class CrossTokenLoss(Loss):
                     if teacher_input_ids_group is not None
                     else None,
                 )
-                kd, metrics = self._compute_pkl(
+                kd = self._compute_pkl(
                     student_logits, t_logits, labels, i,
                     student_input_ids=s_ids,
                     teacher_input_ids=t_ids,
@@ -671,7 +670,7 @@ class CrossTokenLoss(Loss):
                     if teacher_input_ids_group is not None
                     else None,
                 )
-                kd, metrics = self._compute_hkl(
+                kd = self._compute_hkl(
                     student_logits, t_logits, labels, i,
                     student_input_ids=s_ids,
                     teacher_input_ids=t_ids,
@@ -679,9 +678,7 @@ class CrossTokenLoss(Loss):
                 )
             else:
                 raise ValueError(f"Unknown loss_type: {self.loss_type}")
-
             total_kd = total_kd + weight * kd
-            teacher_metrics.append({'index': i, 'weight': weight, **metrics})
 
         # Combine KD + CE
         if self.dynamic_loss_scaling:
@@ -748,7 +745,7 @@ class CrossTokenLoss(Loss):
             student_input_ids: Optional[torch.Tensor] = None,
             teacher_input_ids: Optional[torch.Tensor] = None,
             teacher_input_lengths: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Dict]:
+    ) -> torch.Tensor:
         """NeMo-style projection-KL loss with chunk alignment.
 
         When both ``student_input_ids`` and ``teacher_input_ids`` are provided,
@@ -994,6 +991,7 @@ class CrossTokenLoss(Loss):
             teach_top1 = teacher_k.argmax(dim=-1)
             matches = (proj_top1 == teach_top1) & valid_mask
             proj_acc = matches.sum().float() / valid_f.sum().clamp(min=1.0)
+      return kd_loss
 
 
     # ------------------------------------------------------------------
@@ -1189,7 +1187,7 @@ class CrossTokenLoss(Loss):
     # H-KL mode (gold loss with common/uncommon + ULD)
     # ------------------------------------------------------------------
 
-    def _compute_hkl(
+       def _compute_pkl(
             self,
             student_logits: torch.Tensor,
             teacher_probs: torch.Tensor,
@@ -1199,205 +1197,219 @@ class CrossTokenLoss(Loss):
             student_input_ids: Optional[torch.Tensor] = None,
             teacher_input_ids: Optional[torch.Tensor] = None,
             teacher_input_lengths: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Dict]:
-        """H-KL loss: common-KL + uncommon-L1 + ULD.
+    ) -> torch.Tensor:
+        """NeMo-style projection-KL loss with chunk alignment."""
 
-        Steps:
-        1. Shift for next-token.
-        2. Compute logprobs for student and teacher.
-        3. Common tokens → KL。有 input_ids 时走字符跨度 chunk 对齐
-           (教师 token 按重叠分配进学生位置 chunk,教师侧 chunk 平均;
-           学生位置即 chunk 轴)——P-KL 的教训:跨 tokenizer 逐位置配对
-           是错位的,common-KL 因此虚高。
-        4. Uncommon tokens → L1 on top-k(教师侧同样 chunk 平均)。
-        5. Weighted sum: gamma_kl*common_KL + gamma_l1*L1(NeMo 对齐,
-           无 ULD 熵项),再乘 T*T。
-        """
         T = self.temperature
         eps = 1e-10
 
+        # Next-token shift
         shift_student_logits = student_logits[..., :-1, :].contiguous()
         shift_teacher = teacher_probs[..., :-1, :].contiguous().to(
             shift_student_logits.device
         )
-        shift_labels = labels[..., 1:].contiguous().to(shift_student_logits.device)
+        shift_labels = labels[..., 1:].contiguous().to(
+            shift_student_logits.device
+        )
 
-        # Tokenizer vocab size (sizes the exact-token map).  The model's
-        # lm_head may have a larger out_features (HF padding), so slice
-        # the teacher tensor to the tokenizer width.
+        # Tokenizer-level vocab sizing
         tkr_vocab_size = self.teacher_vocab_sizes[teacher_index]
         model_vocab_size = shift_teacher.shape[-1]
+
         if model_vocab_size > tkr_vocab_size:
             shift_teacher = shift_teacher[..., :tkr_vocab_size]
 
-        # ── Chunk alignment (与 P-KL 同一机制) ────────────────────────
+        # Chunk alignment
         use_chunk_alignment = (
-            student_input_ids is not None and teacher_input_ids is not None
+            student_input_ids is not None
+            and teacher_input_ids is not None
         )
+
         if use_chunk_alignment:
-            s_chunk_id, t_chunk_id, max_chunks = self._build_chunk_ids(
+            (
+                student_chunk_id,
+                teacher_chunk_id,
+                max_chunks,
+            ) = self._build_chunk_ids(
                 student_input_ids,
                 teacher_input_ids,
                 teacher_index,
                 teacher_input_lengths,
             )
-            s_chunk_id = s_chunk_id.to(shift_student_logits.device)
-            t_chunk_id = t_chunk_id.to(shift_student_logits.device)
-            # 有效 chunk:该学生位置有 ≥1 个教师 token 且学生标签有效
-            t_sizes = (
-                t_chunk_id.unsqueeze(-1)
-                == torch.arange(max_chunks, device=t_chunk_id.device)
-                .view(1, 1, -1)
-            ).sum(dim=1).float()  # [B, C]
-            valid = (t_sizes > 0) & (shift_labels != -100)
-            valid_kl = (t_sizes == 1) & (shift_labels != -100)
-        else:
-            valid = (shift_labels != -100).float()  # [B, S-1]
-            valid_kl = valid
 
-        # Student log-probs on full vocab
-        student_log_probs = F.log_softmax(shift_student_logits / T, dim=-1)
+            s_clen = shift_student_logits.shape[1]
+            t_clen = shift_teacher.shape[1]
+
+            student_chunk_id = student_chunk_id[:, :s_clen]
+            teacher_chunk_id = teacher_chunk_id[:, :t_clen]
+            shift_labels = shift_labels[:, :s_clen]
+
+        else:
+            min_len = min(
+                shift_student_logits.shape[1],
+                shift_teacher.shape[1],
+            )
+
+            shift_student_logits = shift_student_logits[:, :min_len, :]
+            shift_teacher = shift_teacher[:, :min_len, :]
+            shift_labels = shift_labels[:, :min_len]
+
+        # Build loss mask
+        loss_mask = (shift_labels != -100).float()
+
+        # Student log-probs and projection
+        student_log_probs = F.log_softmax(
+            shift_student_logits / T,
+            dim=-1,
+        )
+
         student_probs = student_log_probs.exp()
 
-        # Teacher log-probs (teacher_probs may be probs or raw logits)
-        if shift_teacher.max() > 1.0 or shift_teacher.sum(dim=-1).min() < 0.5:
-            teacher_log_probs = F.log_softmax(shift_teacher / T, dim=-1)
+        projected = self._project_student_probs(
+            student_probs,
+            teacher_index,
+            tkr_vocab_size,
+        )
+
+        # Teacher logits to log-probs
+        if (
+            shift_teacher.max() <= 1.0
+            and shift_teacher.sum(dim=-1).min() > 0.5
+        ):
+            teacher_logits_approx = torch.log(
+                shift_teacher.clamp(min=eps)
+            )
         else:
-            teacher_log_probs = (shift_teacher + eps).log()
+            teacher_logits_approx = shift_teacher
 
-        # Get exact token map
-        common_s = self._common_student_indices_list[teacher_index]
-        common_t = self._common_teacher_indices_list[teacher_index]
-        uncommon_s = self._uncommon_student_indices_list[teacher_index]
-        uncommon_t = self._uncommon_teacher_indices_list[teacher_index]
-
-        # 无对齐回退:截断到 min_seq_len 逐位置配对(旧行为)
-        if not use_chunk_alignment:
-            min_seq_len = min(
-                student_log_probs.shape[1], teacher_log_probs.shape[1]
-            )
-            student_log_probs = student_log_probs[:, :min_seq_len]
-            student_probs = student_probs[:, :min_seq_len]
-            teacher_log_probs = teacher_log_probs[:, :min_seq_len]
-            valid = valid[:, :min_seq_len]
-
-        # --- Common KL (teacher side chunk-averaged when aligned) ---
-        common_kl = torch.tensor(
-            0.0, device=student_logits.device, requires_grad=True
+        # Microbatch-global top-k
+        k = min(
+            self.vocab_topk,
+            tkr_vocab_size,
+            projected.shape[-1],
         )
-        if common_s.numel() > 0:
-            s_common = student_log_probs[
-                ..., common_s.to(student_logits.device)
-            ]  # [B, C, N_c]
-            t_common = teacher_log_probs[
-                ..., common_t.to(student_logits.device)
-            ]  # [B, T-1, N_c]
-            if use_chunk_alignment:
-                t_common, _ = _chunk_average_log_probs(
-                    t_common, t_chunk_id, max_chunks
-                )  # [B, C, N_c]
-            s_common = F.log_softmax(s_common, dim=-1)
-            t_common = F.log_softmax(t_common, dim=-1)
 
-            if self.reverse_kl:
-                kl_elem = F.kl_div(
-                    t_common, s_common, reduction='none', log_target=True
-                )
-            else:
-                kl_elem = F.kl_div(
-                    s_common, t_common, reduction='none', log_target=True
-                )
-
-            kl_per_pos = kl_elem.sum(dim=-1)  # [B, C]
-
-            common_kl = (
-    (kl_per_pos * valid_kl).sum()
-    / valid_kl.sum().clamp(min=1.0)
-)
-
-        # --- Uncommon L1 (teacher side chunk-averaged when aligned) ---
-        l1_uncommon = torch.tensor(
-            0.0, device=student_logits.device, requires_grad=True
+        teacher_flat = teacher_logits_approx.reshape(
+            -1,
+            tkr_vocab_size,
         )
-        uncommon_topk = self.uncommon_topk
 
-        if (uncommon_s.numel() > 0 or uncommon_t.numel() > 0) \
-                and valid.sum() > 0:
-            s_unc = student_probs[
-                ..., uncommon_s.to(student_logits.device)
-            ]  # [B, C, N_us]
-            t_unc = teacher_log_probs.exp()[
-                ..., uncommon_t.to(student_logits.device)
-            ]  # [B, T-1, N_ut]
-            if use_chunk_alignment:
-                t_unc, _ = _chunk_average_log_probs(
-                    t_unc, t_chunk_id, max_chunks
-                )  # [B, C, N_ut]
+        importance = teacher_flat.max(dim=0).values
 
-            max_unc = min(
-                s_unc.shape[-1], t_unc.shape[-1], uncommon_topk
+        _, topk_idx = torch.topk(
+            importance,
+            k=k,
+        )
+
+        topk_idx = topk_idx.sort().values
+
+        # Teacher top-k subset log-probs
+        teacher_topk_logits = teacher_logits_approx[..., topk_idx]
+
+        teacher_topk_log_probs = torch.log_softmax(
+            teacher_topk_logits / T,
+            dim=-1,
+        )
+
+        # Chunk average
+        if use_chunk_alignment:
+
+            projected_chunks, _ = _chunk_average_log_probs(
+                projected,
+                student_chunk_id,
+                max_chunks,
             )
-            if max_unc > 0:
-                # Sort descending and truncate
-                if s_unc.shape[-1] > max_unc:
-                    s_unc = torch.topk(
-                        s_unc, k=max_unc, dim=-1, largest=True
-                    ).values
-                if t_unc.shape[-1] > max_unc:
-                    t_unc = torch.topk(
-                        t_unc, k=max_unc, dim=-1, largest=True
-                    ).values
 
-                min_len = min(s_unc.shape[-1], t_unc.shape[-1])
-                s_unc = s_unc[..., :min_len]
-                t_unc = t_unc[..., :min_len]
+            teacher_chunks, _ = _chunk_average_log_probs(
+                teacher_topk_log_probs,
+                teacher_chunk_id,
+                max_chunks,
+            )
 
-                l1_per_pos = F.l1_loss(
-                    s_unc, t_unc, reduction='none'
-                ).sum(dim=-1)  # [B, C]
-                l1_uncommon = (
-                    (l1_per_pos * valid).sum() / valid.sum().clamp(min=1.0)
-                )
+            s_sizes = (
+                student_chunk_id.unsqueeze(-1)
+                == torch.arange(
+                    max_chunks,
+                    device=student_chunk_id.device,
+                ).view(1, 1, -1)
+            ).sum(dim=1).float()
 
-        # Weighted combination
-        # NeMo 对齐:无 ULD 项(H-KL = common-KL + uncommon-L1),
-        # gamma_l1 = 1 - gamma_kl - gamma_uld(默认 0.5/0.0 → L1=0.5)
-        gamma_l1 = max(0.0, 1.0 - self.gamma_kl - self.gamma_uld)
-        kd_loss = (
-                          self.gamma_kl * common_kl +
-                          gamma_l1 * l1_uncommon
-                  ) * T * T
+            t_sizes = (
+                teacher_chunk_id.unsqueeze(-1)
+                == torch.arange(
+                    max_chunks,
+                    device=teacher_chunk_id.device,
+                ).view(1, 1, -1)
+            ).sum(dim=1).float()
 
-        # Top-1 accuracy on common subset
-        with torch.no_grad():
-            if common_s.numel() > 0:
-                s_c = student_log_probs[
-                    ..., common_s.to(student_logits.device)
-                ]
-                t_c = teacher_log_probs[
-                    ..., common_t.to(student_logits.device)
-                ]
-                if use_chunk_alignment:
-                    t_c, _ = _chunk_average_log_probs(
-                        t_c, t_chunk_id, max_chunks
-                    )
-                s_top1 = s_c.argmax(dim=-1)
-                t_top1 = t_c.argmax(dim=-1)
-                matches = (s_top1 == t_top1) & valid.bool()
-                common_acc = (
-                    matches.sum().float() / valid.sum().clamp(min=1.0)
-                )
-            else:
-                common_acc = torch.tensor(0.0)
+            chunk_valid = (
+                (s_sizes > 0)
+                & (t_sizes > 0)
+                & (shift_labels != -100)
+            )
 
-        metrics = {
-            'kd_loss': kd_loss.item(),
-            'kl_common': common_kl.item(),
-            'l1_uncommon': l1_uncommon.item(),
-            'proj_accuracy': common_acc.item(),
-        }
-        return kd_loss, metrics
+            proj_C = projected_chunks
+            tgt_C = teacher_chunks
+            valid_mask = chunk_valid
 
+        else:
+            proj_C = projected
+            tgt_C = teacher_topk_log_probs
+            valid_mask = loss_mask > 0
+
+        # Slice to top-k
+        projected_k = proj_C[..., topk_idx]
+        teacher_log_probs_k = tgt_C
+
+        # Renormalize projected student within top-k
+        projected_k = projected_k / (
+            projected_k.sum(dim=-1, keepdim=True) + eps
+        )
+
+        log_projected_k = (projected_k + eps).log()
+
+        # Renormalize teacher within top-k
+        teacher_log_probs_k = teacher_log_probs_k - torch.logsumexp(
+            teacher_log_probs_k,
+            dim=-1,
+            keepdim=True,
+        )
+
+        log_teacher_k = teacher_log_probs_k
+
+        # KL divergence
+        if self.reverse_kl:
+            per_pos_kl = F.kl_div(
+                log_teacher_k,
+                log_projected_k,
+                reduction='none',
+                log_target=True,
+            ).sum(dim=-1)
+
+        else:
+            per_pos_kl = F.kl_div(
+                log_projected_k,
+                log_teacher_k,
+                reduction='none',
+                log_target=True,
+            ).sum(dim=-1)
+
+        # Masked KL loss
+        valid_f = valid_mask.float()
+
+        masked_kl = (
+            (per_pos_kl * valid_f).sum()
+            / valid_f.sum().clamp(min=1.0)
+        )
+
+        # Numerical stability
+        masked_kl = masked_kl.clamp(min=0.0)
+
+        kd_loss = masked_kl * T * T
+
+        return kd_loss
+
+        
     # ------------------------------------------------------------------
     # Statistics
     # ------------------------------------------------------------------
