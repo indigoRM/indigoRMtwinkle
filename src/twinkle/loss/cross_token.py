@@ -298,8 +298,10 @@ class CrossTokenLoss(Loss):
             token_text = teacher_tok.decode(
                 [token_id], skip_special_tokens=False
             )
-            teacher_exact_text_to_id[token_text] = token_id
-            teacher_stripped_text_to_id[token_text.strip()] = token_id
+            teacher_exact_text_to_id.setdefault(token_text, token_id)
+
+            if not self.strict_exact_vocab:
+               teacher_stripped_text_to_id.setdefault(token_text.strip(), token_id)
         self._teacher_text_maps_list[teacher_index] = (
             teacher_exact_text_to_id, teacher_stripped_text_to_id
         )
@@ -365,6 +367,9 @@ class CrossTokenLoss(Loss):
             proj_t = self.projection_teacher_indices_list[i].cpu()
             proj_v = self.projection_values_list[i].cpu().float()
             proj_row_max = {}  # s_id -> (max_value, argmax_teacher)
+            student_eos_id = getattr(self.student_tokenizer, 'eos_token_id', None)
+
+            teacher_eos_id = getattr(teacher_tok, 'eos_token_id', None)
             for s_, t_, v_ in zip(
                     proj_s.tolist(), proj_t.tolist(), proj_v.tolist()
             ):
@@ -374,13 +379,15 @@ class CrossTokenLoss(Loss):
                 elif v_ == cur[0] and t_ < cur[1]:
                     proj_row_max[s_] = (v_, t_)  # 同权 → 最低教师 index
             for s_id in range(self.student_vocab_size):
-
                 s_text = student_texts[s_id]
-                teacher_id = teacher_exact_text_to_id.get(s_text)
-                if teacher_id is None:
-                    teacher_id = teacher_stripped_text_to_id.get(
-                        s_text.strip()
-                    )
+
+                if (student_eos_id is not None and teacher_eos_id is not None and s_id == student_eos_id and 0 <= teacher_eos_id < len(teacher_tok)):
+                    teacher_id = teacher_eos_id
+                else:
+                     teacher_id = teacher_exact_text_to_id.get(s_text)
+
+                if teacher_id is None and not self.strict_exact_vocab:
+                   teacher_id = teacher_stripped_text_to_id.get(s_text.strip())
                 if teacher_id is not None:
                     common_s.append(s_id)
                     common_t.append(teacher_id)
@@ -425,13 +432,14 @@ class CrossTokenLoss(Loss):
     def _generate_cache_key(self) -> str:
         """Generate cache key from tokenizer configurations."""
         config_data = {
-            'student_vocab': self.student_tokenizer.get_vocab(),
-            'teacher_vocabs': [t.get_vocab() for t in self.teacher_tokenizer_group],
-            'max_length': self.max_length,
-            'beta': self.beta,
-            'gamma': self.gamma,
-            'projection_topk': self.projection_topk,
-        }
+    'student_vocab': self.student_tokenizer.get_vocab(),
+    'teacher_vocabs': [t.get_vocab() for t in self.teacher_tokenizer_group],
+    'max_length': self.max_length,
+    'beta': self.beta,
+    'gamma': self.gamma,
+    'projection_topk': self.projection_topk,
+    'strict_exact_vocab': self.strict_exact_vocab,
+}
         config_bytes = pickle.dumps(config_data)
         return hashlib.md5(config_bytes).hexdigest()
 
@@ -464,6 +472,8 @@ class CrossTokenLoss(Loss):
         teacher_indices = []
         values = []
         matched_student_ids = set()
+        student_eos_id = getattr(self.student_tokenizer, 'eos_token_id', None)
+        teacher_eos_id = getattr(teacher_tokenizer, 'eos_token_id', None)
         if not hasattr(self, '_exact_matched_student_ids'):
             self._exact_matched_student_ids = [
                 set() for _ in range(self.num_teachers)
@@ -478,8 +488,10 @@ class CrossTokenLoss(Loss):
             token_text = teacher_tokenizer.decode(
                 [token_id], skip_special_tokens=False
             )
-            teacher_exact_text_to_id[token_text] = token_id
-            teacher_stripped_text_to_id[token_text.strip()] = token_id
+            teacher_exact_text_to_id.setdefault(token_text, token_id)
+
+            if not self.strict_exact_vocab:
+               teacher_stripped_text_to_id.setdefault(token_text.strip(), token_id)
         if self.loss_type == 'hkl' and self._teacher_text_maps_list[teacher_index] is None:
             self._teacher_text_maps_list[teacher_index] = (
                 teacher_exact_text_to_id, teacher_stripped_text_to_id
@@ -492,20 +504,23 @@ class CrossTokenLoss(Loss):
                 [student_id], skip_special_tokens=False
             )
             student_texts.append(student_token_text)
-            # 同 id 优先:学生 id 在教师词表内且解码文本相同 → 恒等映射
-            # (修复同文本多 id 坍缩,如字节回退 token 多个 id 均解码为 U+FFFD)
             teacher_id = None
-            if student_id < teacher_vocab_size:
-                if teacher_tokenizer.decode(
-                        [student_id], skip_special_tokens=False
-                ) == student_token_text:
-                    teacher_id = student_id
+            # EOS 直接按照特殊 Token ID 对齐
+            if (student_eos_id is not None
+                and teacher_eos_id is not None
+                and student_id == student_eos_id
+                and 0 <= teacher_eos_id < teacher_vocab_size):
+                   teacher_id = teacher_eos_id
+            # 普通 Token：相同 ID 且解码文本一致时优先匹配
+            elif student_id < teacher_vocab_size:
+               if teacher_tokenizer.decode([student_id], skip_special_tokens=False) == student_token_text:
+                  teacher_id = student_id
+            # 精确文本匹配
             if teacher_id is None:
-                teacher_id = teacher_exact_text_to_id.get(student_token_text)
-            if teacher_id is None:
-                teacher_id = teacher_stripped_text_to_id.get(
-                    student_token_text.strip()
-                )
+               teacher_id = teacher_exact_text_to_id.get(student_token_text)
+            # 只有兼容模式才允许去空格匹配   
+            if teacher_id is None and not self.strict_exact_vocab:
+               teacher_id = teacher_stripped_text_to_id.get(student_token_text.strip())
             if teacher_id is not None:
                 student_indices.append(student_id)
                 teacher_indices.append(teacher_id)
