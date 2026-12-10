@@ -583,6 +583,8 @@ class CrossTokenLoss(Loss):
 
         # Get teacher data
         teacher_logits_group = kwargs.get('teacher_logits_group')
+        student_prompt_char_lengths = kwargs.get('student_prompt_char_lengths')
+        teacher_prompt_char_lengths_group = kwargs.get('teacher_prompt_char_lengths_group')
         if teacher_logits_group is None:
             teacher_logits_group = outputs.get('teacher_logits_group')
 
@@ -643,6 +645,11 @@ class CrossTokenLoss(Loss):
                 if teacher_input_lengths_group is not None
                 else None,
             )
+            teacher_prompt_char_lengths = self._resolve_alignment_ids(teacher_prompt_char_lengths_group,
+                i
+                if teacher_prompt_char_lengths_group is not None
+                else None,
+            )
 
             if self.loss_type == 'pkl':
                 # Resolve per-teacher chunk-alignment input_ids.
@@ -659,6 +666,8 @@ class CrossTokenLoss(Loss):
                     student_input_ids=s_ids,
                     teacher_input_ids=t_ids,
                     teacher_input_lengths=teacher_lengths,
+                    student_prompt_char_lengths=student_prompt_char_lengths,
+                    teacher_prompt_char_lengths=teacher_prompt_char_lengths,
                 )
             elif self.loss_type == 'hkl':
                 # 与 pkl 相同的 chunk 对齐输入(common-KL 用字符跨度对齐)
@@ -675,6 +684,8 @@ class CrossTokenLoss(Loss):
                     student_input_ids=s_ids,
                     teacher_input_ids=t_ids,
                     teacher_input_lengths=teacher_lengths,
+                    student_prompt_char_lengths=student_prompt_char_lengths,
+                    teacher_prompt_char_lengths=teacher_prompt_char_lengths,
                 )
             else:
                 raise ValueError(f"Unknown loss_type: {self.loss_type}")
@@ -745,6 +756,8 @@ class CrossTokenLoss(Loss):
             student_input_ids: Optional[torch.Tensor] = None,
             teacher_input_ids: Optional[torch.Tensor] = None,
             teacher_input_lengths: Optional[torch.Tensor] = None,
+            student_prompt_char_lengths: Optional[torch.Tensor] = None,
+            teacher_prompt_char_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """NeMo-style projection-KL loss with chunk alignment.
 
@@ -795,11 +808,13 @@ class CrossTokenLoss(Loss):
                 teacher_chunk_id,  # [B, Tt-1]  values in [-1, max_chunks)
                 max_chunks,
             ) = self._build_chunk_ids(
-                student_input_ids,
-                teacher_input_ids,
-                teacher_index,
-                teacher_input_lengths,
-            )
+          student_input_ids,
+          teacher_input_ids,
+          teacher_index,
+          teacher_input_lengths,
+          student_prompt_char_lengths,
+          teacher_prompt_char_lengths,
+      )
             # Trim seq dims to match the shifted logits
             s_clen = shift_student_logits.shape[1]
             t_clen = shift_teacher.shape[1]
@@ -1054,13 +1069,15 @@ class CrossTokenLoss(Loss):
             spans_batch.append(spans)
         return spans_batch
 
-    def _build_chunk_ids(
-            self,
-            student_input_ids: torch.Tensor,
-            teacher_input_ids: torch.Tensor,
-            teacher_index: int,
-            teacher_input_lengths: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, int]:
+   def _build_chunk_ids(
+           self,
+           student_input_ids: torch.Tensor,
+           teacher_input_ids: torch.Tensor,
+           teacher_index: int,
+           teacher_input_lengths: Optional[torch.Tensor] = None,
+           student_prompt_char_lengths: Optional[torch.Tensor] = None,
+           teacher_prompt_char_lengths: Optional[torch.Tensor] = None,
+   ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """Build chunk-id tensors via character-span overlap.
 
         Each student position is its own chunk (``max_chunks = seq_len_s - 1``
@@ -1091,6 +1108,33 @@ class CrossTokenLoss(Loss):
         # the first position to align with next-token shift.
         s_spans_full = self._character_spans(student_input_ids, self.student_tokenizer)
         t_spans_full = self._character_spans(teacher_input_ids, teacher_tok)
+        # Convert absolute character positions to response-relative positions.
+        student_offsets = (
+              student_prompt_char_lengths.tolist()
+              if student_prompt_char_lengths is not None
+              else [0] * batch_size
+          )
+
+        teacher_offsets = (
+               teacher_prompt_char_lengths.tolist()
+               if teacher_prompt_char_lengths is not None
+               else [0] * batch_size
+           )
+
+        for b in range(batch_size):
+
+               s_offset = student_offsets[b]
+               t_offset = teacher_offsets[b]
+
+               s_spans_full[b] = [
+                   (start - s_offset, end - s_offset)
+                   for start, end in s_spans_full[b]
+               ]
+
+               t_spans_full[b] = [
+                   (start - t_offset, end - t_offset)
+                   for start, end in t_spans_full[b]
+               ]
 
         s_chunk_id = torch.full(
             (batch_size, s_len), -1, dtype=torch.long, device=device
@@ -1187,7 +1231,7 @@ class CrossTokenLoss(Loss):
     # H-KL mode (gold loss with common/uncommon + ULD)
     # ------------------------------------------------------------------
 
-       def _compute_pkl(
+       def _compute_hkl(
             self,
             student_logits: torch.Tensor,
             teacher_probs: torch.Tensor,
@@ -1231,11 +1275,13 @@ class CrossTokenLoss(Loss):
                 teacher_chunk_id,
                 max_chunks,
             ) = self._build_chunk_ids(
-                student_input_ids,
-                teacher_input_ids,
-                teacher_index,
-                teacher_input_lengths,
-            )
+          student_input_ids,
+          teacher_input_ids,
+          teacher_index,
+          teacher_input_lengths,
+          student_prompt_char_lengths,
+          teacher_prompt_char_lengths,
+         )
 
             s_clen = shift_student_logits.shape[1]
             t_clen = shift_teacher.shape[1]
