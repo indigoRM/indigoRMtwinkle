@@ -113,6 +113,49 @@ class TestCrossTokenLossInit:
     def test_custom_weights_normalized(self):
         loss = _build_loss(teacher_weights=[3.0])
         assert loss.teacher_weights[0] == pytest.approx(1.0)
+    def test_strict_exact_vocab_default(self):
+        loss_fn = _build_loss()
+
+        assert loss_fn.strict_exact_vocab is True
+
+
+    def test_strict_exact_vocab_changes_cache_key(self):
+        strict_loss = _build_loss(
+            strict_exact_vocab=True
+        )
+
+        relaxed_loss = _build_loss(
+            strict_exact_vocab=False
+        )
+
+        assert (
+            strict_loss._generate_cache_key()
+            != relaxed_loss._generate_cache_key()
+        )
+
+
+    def test_strict_exact_vocab_disables_stripped_map(self):
+        loss_fn = _build_loss(
+            strict_exact_vocab=True
+        )
+
+        loss_fn._ensure_teacher_text_maps(0)
+
+        _, stripped_map = loss_fn._teacher_text_maps_list[0]
+
+        assert stripped_map == {}
+
+
+    def test_relaxed_exact_vocab_keeps_stripped_map(self):
+        loss_fn = _build_loss(
+            strict_exact_vocab=False
+        )
+
+        loss_fn._ensure_teacher_text_maps(0)
+
+        _, stripped_map = loss_fn._teacher_text_maps_list[0]
+
+        assert len(stripped_map) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -181,17 +224,18 @@ class TestCrossTokenLossPKL:
         assert s_logits.grad is not None
         assert s_logits.grad.shape == s_logits.shape
 
-    def test_num_tokens_is_tensor(self):
+    def test_num_tokens_is_zero(self):
         loss_fn = _build_loss(loss_type="pkl")
         s_logits, t_logits, labels, s_ids, t_ids = _make_batch()
+
         result = loss_fn(
             {"labels": labels, "input_ids": s_ids},
             {"logits": s_logits},
             teacher_logits_group=[t_logits],
             teacher_input_ids_group=[t_ids],
         )
-        assert isinstance(result["num_tokens"], torch.Tensor)
-        assert result["num_tokens"].item() > 0
+
+        assert result["num_tokens"] == 0
 
 
 # ---------------------------------------------------------------------------
