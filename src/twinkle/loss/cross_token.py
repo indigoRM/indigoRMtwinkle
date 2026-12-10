@@ -138,12 +138,14 @@ class CrossTokenLoss(Loss):
             ce_loss_weight: float = 1.0,
             dynamic_loss_scaling: bool = False,
             projection_topk: int = 8,
+            strict_exact_vocab: bool = True,
             device: Optional[torch.device] = None,
     ):
         super().__init__()
         self.student_tokenizer = student_tokenizer
         self.teacher_tokenizer_group = teacher_tokenizer_group
         self.num_teachers = len(teacher_tokenizer_group)
+        self.strict_exact_vocab = strict_exact_vocab
 
         if teacher_weights is None:
             self.teacher_weights = [1.0 / self.num_teachers] * self.num_teachers
@@ -385,7 +387,7 @@ class CrossTokenLoss(Loss):
                     continue
                 # NeMo H-KL relaxed 规则:投影 top 权重 ≥ 0.6 计入 common
                 row = proj_row_max.get(s_id)
-                if row is not None and row[0] >= 0.6:
+                if not self.strict_exact_vocab and row is not None and row[0] >= 0.6:
                     common_s.append(s_id)
                     common_t.append(row[1])
                 else:
@@ -681,10 +683,9 @@ class CrossTokenLoss(Loss):
         # Compute number of valid tokens. Return as a tensor (not an int) to
         # match the LossOutput convention: calculate_loss divides num_tokens by
         # dp_world_size and calls .item() on it (see CrossEntropyLoss).
-        loss_mask = (labels != -100).float()
-        num_tokens = loss_mask.sum().clamp(min=1)
 
-        return LossOutput(loss=loss, num_tokens=num_tokens)
+        return LossOutput(loss=loss, num_tokens=0,)
+      
 
     def _topk_to_full(self, topk_logprobs_group, topk_indices_group):
         """Convert vLLM top-k logprobs to full-vocab probability tensors."""
@@ -965,10 +966,6 @@ class CrossTokenLoss(Loss):
             lse_full = torch.logsumexp(
                 teacher_logits_approx / T, dim=-1
             )  # [B, T_t]
-            teacher_topk_cov = (
-                (teacher_topk_logits / T - lse_full.unsqueeze(-1))
-                .exp().sum(dim=-1).mean().item()
-            )
 
         # ── Accuracy ─────────────────────────────────────────────────────
         with torch.no_grad():
@@ -983,14 +980,6 @@ class CrossTokenLoss(Loss):
             matches = (proj_top1 == teach_top1) & valid_mask
             proj_acc = matches.sum().float() / valid_f.sum().clamp(min=1.0)
 
-        metrics = {
-            'kd_loss': kd_loss.item(),
-            'proj_accuracy': proj_acc.item(),
-            'proj_mass_min': proj_mass_min,
-            'proj_mass_mean': proj_mass_mean,
-            'teacher_topk_cov': teacher_topk_cov,
-        }
-        return kd_loss, metrics
 
     # ------------------------------------------------------------------
     # Chunk alignment helpers
@@ -1245,9 +1234,11 @@ class CrossTokenLoss(Loss):
                 == torch.arange(max_chunks, device=t_chunk_id.device)
                 .view(1, 1, -1)
             ).sum(dim=1).float()  # [B, C]
-            valid = (t_sizes > 0) & (shift_labels != -100)  # [B, C]
+            valid = (t_sizes > 0) & (shift_labels != -100)
+            valid_kl = (t_sizes == 1) & (shift_labels != -100)
         else:
             valid = (shift_labels != -100).float()  # [B, S-1]
+            valid_kl = valid
 
         # Student log-probs on full vocab
         student_log_probs = F.log_softmax(shift_student_logits / T, dim=-1)
@@ -1290,6 +1281,8 @@ class CrossTokenLoss(Loss):
                 t_common, _ = _chunk_average_log_probs(
                     t_common, t_chunk_id, max_chunks
                 )  # [B, C, N_c]
+            s_common = F.log_softmax(s_common, dim=-1)
+            t_common = F.log_softmax(t_common, dim=-1)
 
             if self.reverse_kl:
                 kl_elem = F.kl_div(
@@ -1301,9 +1294,11 @@ class CrossTokenLoss(Loss):
                 )
 
             kl_per_pos = kl_elem.sum(dim=-1)  # [B, C]
+
             common_kl = (
-                (kl_per_pos * valid).sum() / valid.sum().clamp(min=1.0)
-            )
+    (kl_per_pos * valid_kl).sum()
+    / valid_kl.sum().clamp(min=1.0)
+)
 
         # --- Uncommon L1 (teacher side chunk-averaged when aligned) ---
         l1_uncommon = torch.tensor(
