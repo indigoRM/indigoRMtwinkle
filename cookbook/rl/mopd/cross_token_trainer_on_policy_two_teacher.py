@@ -94,6 +94,7 @@ from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.loss import CrossTokenLoss
 from twinkle.model import TransformersModel
 from twinkle.sampler import vLLMSampler
+from copy import deepcopy
 
 logger = get_logger()
 
@@ -194,17 +195,21 @@ UNCOMMON_TOPK = int(os.environ.get('UNCOMMON_TOPK', 8192))
 MAX_LENGTH_SEQ = int(os.environ.get('MAX_LENGTH_SEQ', 2048))
 MAX_NEW_TOKENS = int(os.environ.get('MAX_NEW_TOKENS', 2048))
 N_SAMPLES = int(os.environ.get('N_SAMPLES', 1))
-# KD 权重 1.0 → 0.5:CE 项(学生对自己生成 token 的 CE,weight=1)锚定
-# 学生自身分布;KD 权重减半以减缓被教师公式化区域(拒绝/模板文本)劫持
-# 的漂移速度。与 TEMPERATURE=1.2 组合后有效 KD 强度基本不变(见上)。
-KL_LOSS_WEIGHT = float(os.environ.get('KL_LOSS_WEIGHT', 0.5))
-CE_LOSS_WEIGHT = float(os.environ.get('CE_LOSS_WEIGHT', 1.0))
+KL_LOSS_WEIGHT = float(
+    os.environ.get('KL_LOSS_WEIGHT', 1.0)
+)
+
+CE_LOSS_WEIGHT = float(
+    os.environ.get('CE_LOSS_WEIGHT', 0.0)
+)
 DYNAMIC_LOSS_SCALING = os.environ.get(
     'DYNAMIC_LOSS_SCALING', 'false'
 ).lower() in ('true', '1', 'yes')
-# KL 方向:默认 true = 正向 KL(学生‖教师)(Σ p·ln(p/q),对教师低分有
-# 区分度)——反向 KL(教师‖学生)在精确投影 + 教师分布散落时被 eps 地板
-# 放大到 20+,无区分度。NeMo 用反向但配合软投影,我们场景必须正向。
+if DYNAMIC_LOSS_SCALING and CE_LOSS_WEIGHT == 0.0:
+    raise ValueError(
+        'DYNAMIC_LOSS_SCALING requires CE_LOSS_WEIGHT > 0. '
+        'Disable dynamic loss scaling for pure KD training.'
+    )
 REVERSE_KL = os.environ.get('REVERSE_KL', 'true').lower() in ('true', '1', 'yes')
 # 短生成过滤:生成 token 数 < MIN_GEN_TOKENS 的样本跳过训练。
 # 短生成(1-2 个模板 token)产生无信号噪声步(proj_mass=0 → KD/CE≈0 微负),
@@ -311,36 +316,90 @@ def prepare_teacher_inputs_from_student_gen(
         sample_response: list,
         student_tokenizer,
         teacher_tokenizer,
-) -> list:
-    """Decode student-generated sequences and re-encode for a teacher.
+        return_prompt_lengths: bool = False,
+):
+    """Prepare teacher inputs using the teacher's native chat template."""
 
-    Args:
-        sample_response: List of vLLM response objects from student_sampler.sample().
-        student_tokenizer: Student model tokenizer (for decoding).
-        teacher_tokenizer: One teacher model tokenizer (for re-encoding).
-
-    Returns:
-        List of new_input_feature dicts with teacher-tokenized 'input_ids'.
-    """
     teacher_inputs = []
+    teacher_prompt_char_lengths = []
+
     for resp in sample_response:
         for seq in resp.sequences:
-            full_ids = seq.new_input_feature['input_ids']
-            text = student_tokenizer.decode(full_ids, skip_special_tokens=False)
+            feature = seq.new_input_feature
 
-            # 不加特殊 token:教师序列必须与学生的字符跨度一一对应。
-            # add_special_tokens=True 会给 Llama 加 <|begin_of_text|>(15 字符),
-            # 教师所有字符跨度整体偏移 → chunk 对齐系统性错位
-            # (学生响应区对齐到教师模板区,KL 触底)。
-            teacher_ids = teacher_tokenizer.encode(text, add_special_tokens=False)
+            full_ids = _as_list(feature['input_ids'])
+            prompt_token_count = len(resp.prompt_token_ids)
+
+            # Extract the student-generated response only.
+            response_ids = full_ids[prompt_token_count:]
+
+            response_text = student_tokenizer.decode(
+                response_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+
+            # The sampler preserves the original messages and appends
+            # the generated assistant response to the final message.
+            messages = feature.get('messages')
+
+            if not messages or messages[-1].get('role') != 'assistant':
+                raise ValueError(
+                    'Expected messages with a generated assistant response.'
+                )
+
+            # Recover the original prompt messages.
+            prompt_messages = [
+                dict(message) for message in messages[:-1]
+            ]
+
+            # Encode the prompt using the teacher's native template.
+            teacher_prompt_ids = _as_list(
+                teacher_tokenizer.apply_chat_template(
+                    prompt_messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            )
+
+            # Calculate prompt character length.
+            teacher_prompt_text = teacher_tokenizer.decode(
+                teacher_prompt_ids,
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+
+            teacher_prompt_char_lengths.append(
+                len(teacher_prompt_text)
+            )
+
+            # Append the student-generated response.
+            teacher_messages = prompt_messages + [{
+                'role': 'assistant',
+                'content': response_text,
+            }]
+
+            teacher_ids = _as_list(
+                teacher_tokenizer.apply_chat_template(
+                    teacher_messages,
+                    tokenize=True,
+                    add_generation_prompt=False,
+                    enable_thinking=False,
+                )
+            )
+
             teacher_ids = teacher_ids[:MAX_LENGTH_SEQ]
 
             teacher_inputs.append({
                 'input_ids': teacher_ids,
                 'labels': teacher_ids[:],
             })
-    return teacher_inputs
 
+    if return_prompt_lengths:
+        return teacher_inputs, teacher_prompt_char_lengths
+
+    return teacher_inputs
 
 def _as_list(ids):
     """Convert token ids (tensor / list / array) to a plain Python list."""
@@ -687,17 +746,65 @@ def train():
             for (resp, seq), v in zip(pairs, valid_pairs)
             if v
         ]
+        # Calculate student prompt character lengths.
+        student_prompt_char_lengths = []
+
+        for (resp, seq), v in zip(pairs, valid_pairs):
+            if not v:
+                continue
+
+            full_ids = _as_list(
+                seq.new_input_feature['input_ids'])
+
+            prompt_ids = full_ids[:len(resp.prompt_token_ids)]
+
+            prompt_text = student_tokenizer.decode(
+                prompt_ids,
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+
+            student_prompt_char_lengths.append(
+                len(prompt_text)
+            )
+
+        student_prompt_char_lengths = torch.tensor(
+            student_prompt_char_lengths,
+            dtype=torch.long,
+        )
 
         # ── Step 3: Prepare teacher inputs (decode + re-encode) ──────────────
         # 每个教师各自重编码(不同 tokenizer/词表),与 valid_pairs 同序
         # (resp→seq 遍历),过滤短生成样本
         teacher_inputs_list = []
+        teacher_prompt_char_lengths_list = []
+
         for teacher_tokenizer in teacher_tokenizers:
-            t_inputs = prepare_teacher_inputs_from_student_gen(
-                sample_response, student_tokenizer, teacher_tokenizer,
+
+            t_inputs, t_prompt_char_lengths = (
+                prepare_teacher_inputs_from_student_gen(
+                    sample_response,
+                    student_tokenizer,
+                    teacher_tokenizer,
+                    return_prompt_lengths=True,
+                )
             )
-            teacher_inputs_list.append(
-                [t for t, v in zip(t_inputs, valid_pairs) if v]
+
+            teacher_inputs_list.append([
+                t for t, v in zip(t_inputs, valid_pairs) if v
+            ])
+
+            teacher_prompt_char_lengths_list.append(
+                torch.tensor(
+                    [
+                        length
+                        for length, v in zip(
+                            t_prompt_char_lengths, valid_pairs
+                        )
+                        if v
+                    ],
+                    dtype=torch.long,
+                )
             )
 
         # ── Step 4: Submit all teacher forwards before collecting any result ───────
